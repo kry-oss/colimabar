@@ -116,7 +116,16 @@ jobs:
               CODE_SIGN_IDENTITY="${{ steps.signing.outputs.identity }}" \
               DEVELOPMENT_TEAM="${{ steps.signing.outputs.team_id }}" \
               OTHER_CODE_SIGN_FLAGS="--timestamp" \
+              CODE_SIGN_INJECT_BASE_ENTITLEMENTS=NO \
               clean build
+
+            # Xcode injects the debug-only get-task-allow entitlement unless told
+            # not to, and the notary service rejects any build that carries it.
+            if codesign -d --entitlements - --xml build/Build/Products/Release/ColimaBar.app 2>/dev/null \
+                | grep -q 'get-task-allow'; then
+              echo "::error::ColimaBar.app carries com.apple.security.get-task-allow; notarization would reject it."
+              exit 1
+            fi
           else
             xcodebuild -project ColimaBar.xcodeproj -scheme ColimaBar \
               -configuration Release -derivedDataPath ./build \
@@ -145,9 +154,20 @@ jobs:
             fi
             KEY="$RUNNER_TEMP/notary.p8"
             echo "$APPLE_API_KEY_BASE64" | base64 --decode > "$KEY"
-            xcrun notarytool submit "$ZIP" \
-              --key "$KEY" --key-id "$APPLE_API_KEY" --issuer "$APPLE_API_ISSUER" \
-              --wait --timeout 30m
+            NOTARY="--key $KEY --key-id $APPLE_API_KEY --issuer $APPLE_API_ISSUER"
+            # notarytool exits non-zero on Invalid; keep going so the log below
+            # shows Apple's reason instead of only "status: Invalid".
+            xcrun notarytool submit "$ZIP" $NOTARY --wait --timeout 30m \
+              --output-format json > "$RUNNER_TEMP/notary.json" || true
+            cat "$RUNNER_TEMP/notary.json"; echo
+            SUBMISSION=$(plutil -extract id raw -o - "$RUNNER_TEMP/notary.json" 2>/dev/null || true)
+            STATUS=$(plutil -extract status raw -o - "$RUNNER_TEMP/notary.json" 2>/dev/null || true)
+            if [ "$STATUS" != "Accepted" ]; then
+              [ -n "$SUBMISSION" ] && xcrun notarytool log "$SUBMISSION" $NOTARY || true
+              rm -f "$KEY"
+              echo "::error::Notarization finished with status '${STATUS:-unknown}'. Apple's log is printed above."
+              exit 1
+            fi
             rm -f "$KEY"
 
             # notarytool is handed a zip, but the ticket staples onto the .app —
