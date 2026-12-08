@@ -32,3 +32,35 @@ make release     # Release build + zip + sha256, same as CI produces
 
 Release-notes bullets come from commit subjects since the previous tag, with `Bump to v*`
 commits filtered out — so write commit subjects that read as changelog lines.
+
+## Code signing and notarization
+
+The release job signs with a Developer ID certificate and notarizes through
+`notarytool`, but **only when the Apple secrets are present** — without them it falls
+back to an ad-hoc signed build. The five secrets are kry-oss **org secrets** with
+selected-repository access; a repo only gets them when it ships a signed Mac app:
+
+    APPLE_CERTIFICATE            base64 .p12 containing a Developer ID Application cert
+    APPLE_CERTIFICATE_PASSWORD   its export password
+    APPLE_API_KEY_BASE64         base64 App Store Connect .p8 key
+    APPLE_API_KEY                the key ID
+    APPLE_API_ISSUER             the issuer UUID
+
+There is deliberately no Team ID secret — it's parsed out of the identity name
+(`Developer ID Application: … (TEAMID)`) after import.
+
+ColimaBar is an `.app` bundle built on `macos-15`, so it uses plain `codesign` +
+`notarytool` + `stapler`.
+
+Two things are easy to get wrong if you touch that step:
+
+- The notary ticket staples onto the `.app`, not onto the zip that was submitted — the
+  published artifact must be **re-zipped after stapling**, and the cask's sha256 taken
+  from that second zip.
+- Ad-hoc signing silently disables hardened runtime, which notarization requires. It's
+  set in `project.yml` but only actually takes effect on the signed branch.
+
+Once a signed release has shipped, the Gatekeeper instructions in `README.md` can go.
+The cask and the release notes already drop them automatically: the caveats block in
+`.github/cask.template.rb` is delimited by `__GATEKEEPER_BEGIN__` / `__GATEKEEPER_END__`
+markers that the workflow strips when the build was notarized.

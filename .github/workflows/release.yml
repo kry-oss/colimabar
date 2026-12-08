@@ -51,21 +51,119 @@ jobs:
           # Xcode 26 remains backward-compatible with the older format.
           sed -i '' 's/objectVersion = 77;/objectVersion = 63;/' ColimaBar.xcodeproj/project.pbxproj
 
-      - name: Build (Release, ad-hoc signed)
+      # Signing is optional: without the Apple secrets the job still produces an
+      # ad-hoc signed build, exactly as it did before. With them, the app is
+      # Developer ID signed and notarized, and the Gatekeeper caveats drop out
+      # of both the cask and the release notes.
+      - name: Import Developer ID certificate
+        id: signing
+        env:
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
         run: |
-          xcodebuild -project ColimaBar.xcodeproj -scheme ColimaBar \
-            -configuration Release -derivedDataPath ./build \
-            MARKETING_VERSION="${{ steps.version.outputs.version }}" \
-            CURRENT_PROJECT_VERSION="${{ steps.version.outputs.version }}" \
-            CODE_SIGN_STYLE=Manual CODE_SIGN_IDENTITY="-" DEVELOPMENT_TEAM="" \
-            clean build
+          if [ -z "$APPLE_CERTIFICATE" ]; then
+            echo "::warning::APPLE_CERTIFICATE not set — building ad-hoc signed. Add the APPLE_* secrets to enable Developer ID signing and notarization."
+            echo "signed=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
 
-      - name: Package .app into .zip
+          # Throwaway keychain; it dies with the runner.
+          KEYCHAIN="$RUNNER_TEMP/signing.keychain-db"
+          KEYCHAIN_PASSWORD="$(uuidgen)"
+          echo "$APPLE_CERTIFICATE" | base64 --decode > "$RUNNER_TEMP/cert.p12"
+
+          security create-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN"
+          # Don't let it re-lock mid-build.
+          security set-keychain-settings -lut 21600 "$KEYCHAIN"
+          security unlock-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN"
+          security import "$RUNNER_TEMP/cert.p12" -k "$KEYCHAIN" \
+            -P "$APPLE_CERTIFICATE_PASSWORD" -T /usr/bin/codesign -T /usr/bin/security
+          # Without this, codesign hits an interactive keychain prompt and hangs.
+          security set-key-partition-list -S apple-tool:,apple:,codesign: \
+            -s -k "$KEYCHAIN_PASSWORD" "$KEYCHAIN" > /dev/null
+          # Prepend to the search list so xcodebuild can find the identity.
+          security list-keychains -d user -s "$KEYCHAIN" \
+            $(security list-keychains -d user | tr -d '"')
+          rm -f "$RUNNER_TEMP/cert.p12"
+
+          IDENTITY=$(security find-identity -v -p codesigning "$KEYCHAIN" \
+            | grep "Developer ID Application" | head -1 | sed -E 's/.*"(.*)"/\1/')
+          if [ -z "$IDENTITY" ]; then
+            echo "::error::APPLE_CERTIFICATE contains no 'Developer ID Application' identity."
+            exit 1
+          fi
+          # Team ID is the parenthesised suffix of the identity name, so it
+          # doesn't need a secret of its own.
+          TEAM_ID=$(echo "$IDENTITY" | sed -E 's/.*\(([A-Z0-9]+)\)$/\1/')
+
+          echo "signed=true" >> "$GITHUB_OUTPUT"
+          echo "identity=$IDENTITY" >> "$GITHUB_OUTPUT"
+          echo "team_id=$TEAM_ID" >> "$GITHUB_OUTPUT"
+          echo "Signing identity: $IDENTITY (team $TEAM_ID)"
+
+      - name: Build (Release)
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          if [ "${{ steps.signing.outputs.signed }}" = "true" ]; then
+            # project.yml sets ENABLE_HARDENED_RUNTIME, but ad-hoc signing
+            # silently disables it — notarization requires it on, so it only
+            # actually takes effect on this branch.
+            xcodebuild -project ColimaBar.xcodeproj -scheme ColimaBar \
+              -configuration Release -derivedDataPath ./build \
+              MARKETING_VERSION="$VERSION" CURRENT_PROJECT_VERSION="$VERSION" \
+              CODE_SIGN_STYLE=Manual \
+              CODE_SIGN_IDENTITY="${{ steps.signing.outputs.identity }}" \
+              DEVELOPMENT_TEAM="${{ steps.signing.outputs.team_id }}" \
+              OTHER_CODE_SIGN_FLAGS="--timestamp" \
+              clean build
+          else
+            xcodebuild -project ColimaBar.xcodeproj -scheme ColimaBar \
+              -configuration Release -derivedDataPath ./build \
+              MARKETING_VERSION="$VERSION" CURRENT_PROJECT_VERSION="$VERSION" \
+              CODE_SIGN_STYLE=Manual CODE_SIGN_IDENTITY="-" DEVELOPMENT_TEAM="" \
+              clean build
+          fi
+
+      - name: Package, notarize, and staple
         id: package
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+          SIGNED: ${{ steps.signing.outputs.signed }}
+          APPLE_API_KEY_BASE64: ${{ secrets.APPLE_API_KEY_BASE64 }}
+          APPLE_API_KEY: ${{ secrets.APPLE_API_KEY }}
+          APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
         run: |
           cd build/Build/Products/Release
-          ZIP="ColimaBar-${{ steps.version.outputs.version }}.zip"
+          ZIP="ColimaBar-${VERSION}.zip"
           ditto -c -k --keepParent ColimaBar.app "$ZIP"
+
+          if [ "$SIGNED" = "true" ]; then
+            if [ -z "$APPLE_API_KEY_BASE64" ] || [ -z "$APPLE_API_KEY" ] || [ -z "$APPLE_API_ISSUER" ]; then
+              echo "::error::Signed the app but the notary secrets (APPLE_API_KEY_BASE64 / APPLE_API_KEY / APPLE_API_ISSUER) are missing."
+              exit 1
+            fi
+            KEY="$RUNNER_TEMP/notary.p8"
+            echo "$APPLE_API_KEY_BASE64" | base64 --decode > "$KEY"
+            xcrun notarytool submit "$ZIP" \
+              --key "$KEY" --key-id "$APPLE_API_KEY" --issuer "$APPLE_API_ISSUER" \
+              --wait --timeout 30m
+            rm -f "$KEY"
+
+            # notarytool is handed a zip, but the ticket staples onto the .app —
+            # so the artifact we publish has to be rebuilt from the stapled app,
+            # and the sha256 below must be taken from *that* zip.
+            xcrun stapler staple ColimaBar.app
+            rm -f "$ZIP"
+            ditto -c -k --keepParent ColimaBar.app "$ZIP"
+
+            # Fail the release rather than ship something Gatekeeper rejects.
+            spctl --assess --type execute -vv ColimaBar.app
+            echo "signing_note=Signed with Kry's Developer ID and notarized by Apple — it opens without any Gatekeeper workaround." >> "$GITHUB_OUTPUT"
+          else
+            echo "signing_note=Ad-hoc signed macOS build. On first launch, clear the quarantine flag once with \`xattr -d com.apple.quarantine /Applications/ColimaBar.app\`, or use Open Anyway in System Settings › Privacy & Security." >> "$GITHUB_OUTPUT"
+          fi
+
           SHA=$(shasum -a 256 "$ZIP" | awk '{print $1}')
           echo "sha256=$SHA" >> "$GITHUB_OUTPUT"
           echo "zip_path=build/Build/Products/Release/$ZIP" >> "$GITHUB_OUTPUT"
@@ -120,9 +218,7 @@ jobs:
             brew install --cask kry-oss/tap/colimabar
             ```
 
-            Ad-hoc signed macOS build. On first launch, clear the quarantine flag once with
-            `xattr -d com.apple.quarantine /Applications/ColimaBar.app`, or use Open Anyway in
-            System Settings › Privacy & Security.
+            ${{ steps.package.outputs.signing_note }}
 
       # Short-lived token from the kry-oss tap GitHub App, which is installed only on
       # kry-oss/homebrew-tap with Contents: write. App id and key are org-level settings.
@@ -139,12 +235,23 @@ jobs:
           TAP_TOKEN: ${{ steps.tap-token.outputs.token }}
           VERSION: ${{ steps.version.outputs.version }}
           SHA256: ${{ steps.package.outputs.sha256 }}
+          SIGNED: ${{ steps.signing.outputs.signed }}
         run: |
           git clone "https://x-access-token:${TAP_TOKEN}@github.com/kry-oss/homebrew-tap.git" tap
           mkdir -p tap/Casks
+
+          # A notarized build needs no Gatekeeper instructions, so drop that
+          # block from the caveats entirely; otherwise just strip the markers.
+          if [ "$SIGNED" = "true" ]; then
+            CAVEAT_SED='/__GATEKEEPER_BEGIN__/,/__GATEKEEPER_END__/d'
+          else
+            CAVEAT_SED='/__GATEKEEPER_BEGIN__/d; /__GATEKEEPER_END__/d'
+          fi
+
           sed \
             -e "s|__VERSION__|${VERSION}|g" \
             -e "s|__SHA256__|${SHA256}|g" \
+            -e "$CAVEAT_SED" \
             .github/cask.template.rb > tap/Casks/colimabar.rb
 
           cd tap

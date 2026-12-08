@@ -18,6 +18,7 @@ cask "colimabar" do
   app "ColimaBar.app"
 
   caveats <<~EOS
+    #__GATEKEEPER_BEGIN__
     ColimaBar is currently ad-hoc signed, so macOS Gatekeeper blocks
     it on first launch with a "cannot verify … free of malware" dialog
     (only Close / Move to Bin — the older right-click Open trick no
@@ -34,6 +35,7 @@ cask "colimabar" do
 
     Subsequent launches work normally.
 
+    #__GATEKEEPER_END__
     ColimaBar wraps the `colima` CLI — installed automatically as a
     dependency of this cask.
   EOS
