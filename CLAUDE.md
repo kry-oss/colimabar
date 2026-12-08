@@ -60,7 +60,10 @@ Two things are easy to get wrong if you touch that step:
 - Ad-hoc signing silently disables hardened runtime, which notarization requires. It's
   set in `project.yml` but only actually takes effect on the signed branch.
 
-Once a signed release has shipped, the Gatekeeper instructions in `README.md` can go.
-The cask and the release notes already drop them automatically: the caveats block in
-`.github/cask.template.rb` is delimited by `__GATEKEEPER_BEGIN__` / `__GATEKEEPER_END__`
-markers that the workflow strips when the build was notarized.
+- Xcode injects the debug-only `com.apple.security.get-task-allow` entitlement unless
+  `CODE_SIGN_INJECT_BASE_ENTITLEMENTS=NO`, and the notary service rejects builds that
+  carry it. The job checks for it before submitting, and prints Apple's notary log when
+  a submission is not `Accepted`.
+
+The Gatekeeper caveats in `.github/cask.template.rb` sit between `__GATEKEEPER_BEGIN__` /
+`__GATEKEEPER_END__` markers; the workflow keeps them only for an ad-hoc (unsigned) build.

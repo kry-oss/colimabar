@@ -15,14 +15,7 @@ Colima itself is a declared cask dependency and will be installed automatically 
 > brew uninstall --cask colimabar && brew install --cask kry-oss/tap/colimabar
 > ```
 
-Because the app is currently **ad-hoc signed**, macOS Gatekeeper will block it on first launch with a "cannot verify … free of malware" dialog (only Close / Move to Bin — Apple removed the older right-click Open workaround in Sequoia). Clear the quarantine flag once and open normally:
-
-```bash
-xattr -d com.apple.quarantine /Applications/ColimaBar.app
-open /Applications/ColimaBar.app
-```
-
-Or, from **System Settings › Privacy & Security**, scroll to the bottom and click **Open Anyway** next to ColimaBar.
+Releases are signed with Kry's Developer ID and notarized by Apple, so the app opens normally on first launch.
 
 To upgrade:
 
@@ -122,7 +115,7 @@ git tag vX.Y.Z
 git push origin vX.Y.Z
 ```
 
-The [Release workflow](.github/workflows/release.yml) builds an ad-hoc-signed macOS `.app`, zips it, creates a GitHub Release, and pushes an updated `Casks/colimabar.rb` cask to [kry-oss/homebrew-tap](https://github.com/kry-oss/homebrew-tap) using a short-lived token from the kry-oss tap GitHub App.
+The [Release workflow](.github/workflows/release.yml) builds the macOS `.app`, signs it with Kry's Developer ID, notarizes it with Apple, zips it, creates a GitHub Release, and pushes an updated `Casks/colimabar.rb` cask to [kry-oss/homebrew-tap](https://github.com/kry-oss/homebrew-tap) using a short-lived token from the kry-oss tap GitHub App.
 
 Tags must be semver-prefixed with `v` (e.g. `v0.1.7`).
 
@@ -130,7 +123,6 @@ Tags must be semver-prefixed with `v` (e.g. `v0.1.7`).
 
 ## Known limitations
 
-- **Ad-hoc signed** — see the Gatekeeper workaround at the top. A future release will be Developer ID signed and notarized.
 - **No transitional `Starting` / `Stopping` state** — `colima list --json` only reports `Running` and `Stopped`; the icon flashes orange after the fact when a change is detected between polls, rather than during the operation itself.
 - **Bundle path is baked in when registering for launch-at-login** — if you `make clean` after enabling launch-at-login, the login item points at a missing path. Re-toggle from General settings after rebuilding.
 
