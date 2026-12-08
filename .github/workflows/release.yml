@@ -1,0 +1,159 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Version (e.g. 0.1.0) — required when triggering manually'
+        required: true
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-release:
+    runs-on: macos-15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+        with:
+          # Full history + tags so `git describe` can find the previous tag
+          # for the release-notes step.
+          fetch-depth: 0
+
+      - name: Select latest stable Xcode
+        uses: maxim-lobanov/setup-xcode@v1
+        with:
+          xcode-version: latest-stable
+
+      - name: Install XcodeGen
+        run: brew install xcodegen
+
+      - name: Determine version
+        id: version
+        run: |
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            VERSION="${GITHUB_REF#refs/tags/v}"
+          else
+            VERSION="${{ inputs.version }}"
+          fi
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "Release version: $VERSION"
+
+      - name: Generate Xcode project
+        run: |
+          xcodegen generate
+          # XcodeGen 2.45 hard-writes objectVersion 77 (Xcode 26+ only).
+          # Downgrade to 63 so Xcode 16 on the runner can read the project.
+          # Xcode 26 remains backward-compatible with the older format.
+          sed -i '' 's/objectVersion = 77;/objectVersion = 63;/' ColimaBar.xcodeproj/project.pbxproj
+
+      - name: Build (Release, ad-hoc signed)
+        run: |
+          xcodebuild -project ColimaBar.xcodeproj -scheme ColimaBar \
+            -configuration Release -derivedDataPath ./build \
+            MARKETING_VERSION="${{ steps.version.outputs.version }}" \
+            CURRENT_PROJECT_VERSION="${{ steps.version.outputs.version }}" \
+            CODE_SIGN_STYLE=Manual CODE_SIGN_IDENTITY="-" DEVELOPMENT_TEAM="" \
+            clean build
+
+      - name: Package .app into .zip
+        id: package
+        run: |
+          cd build/Build/Products/Release
+          ZIP="ColimaBar-${{ steps.version.outputs.version }}.zip"
+          ditto -c -k --keepParent ColimaBar.app "$ZIP"
+          SHA=$(shasum -a 256 "$ZIP" | awk '{print $1}')
+          echo "sha256=$SHA" >> "$GITHUB_OUTPUT"
+          echo "zip_path=build/Build/Products/Release/$ZIP" >> "$GITHUB_OUTPUT"
+          echo "Artifact:  $ZIP"
+          echo "sha256:    $SHA"
+
+      - name: Build release-notes body from git log
+        id: notes
+        run: |
+          # Previous tag reachable from HEAD's parent — skips the tag we just
+          # pushed and finds the last release before it.
+          PREV_TAG=$(git describe --tags --abbrev=0 HEAD^ 2>/dev/null || echo "")
+          if [ -z "$PREV_TAG" ]; then
+            RANGE=""
+            COMPARE=""
+          else
+            RANGE="$PREV_TAG..HEAD"
+            COMPARE=$'\n\n**Full changelog:** '"https://github.com/${{ github.repository }}/compare/${PREV_TAG}...v${{ steps.version.outputs.version }}"
+          fi
+          # One bullet per commit subject; drop version-bump commits since
+          # they're only bookkeeping.
+          CHANGES=$(git log --pretty=format:"- %s" $RANGE | grep -v "^- Bump to v" || true)
+          if [ -z "$CHANGES" ]; then
+            CHANGES="- (no code changes)"
+          fi
+          {
+            echo "changes<<CHANGES_EOF"
+            echo "$CHANGES"
+            echo "CHANGES_EOF"
+            echo "compare<<COMPARE_EOF"
+            echo "$COMPARE"
+            echo "COMPARE_EOF"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v${{ steps.version.outputs.version }}
+          name: ColimaBar ${{ steps.version.outputs.version }}
+          files: ${{ steps.package.outputs.zip_path }}
+          fail_on_unmatched_files: true
+          body: |
+            ## What's changed
+
+            ${{ steps.notes.outputs.changes }}${{ steps.notes.outputs.compare }}
+
+            ---
+
+            **Install via Homebrew:**
+
+            ```
+            brew install --cask kry-oss/tap/colimabar
+            ```
+
+            Ad-hoc signed macOS build. On first launch, clear the quarantine flag once with
+            `xattr -d com.apple.quarantine /Applications/ColimaBar.app`, or use Open Anyway in
+            System Settings › Privacy & Security.
+
+      # Short-lived token from the kry-oss tap GitHub App, which is installed only on
+      # kry-oss/homebrew-tap with Contents: write. App id and key are org-level settings.
+      - uses: actions/create-github-app-token@v2
+        id: tap-token
+        with:
+          app-id: ${{ vars.HOMEBREW_TAP_APP_ID }}
+          private-key: ${{ secrets.HOMEBREW_TAP_APP_PRIVATE_KEY }}
+          owner: kry-oss
+          repositories: homebrew-tap
+
+      - name: Bump homebrew-tap cask
+        env:
+          TAP_TOKEN: ${{ steps.tap-token.outputs.token }}
+          VERSION: ${{ steps.version.outputs.version }}
+          SHA256: ${{ steps.package.outputs.sha256 }}
+        run: |
+          git clone "https://x-access-token:${TAP_TOKEN}@github.com/kry-oss/homebrew-tap.git" tap
+          mkdir -p tap/Casks
+          sed \
+            -e "s|__VERSION__|${VERSION}|g" \
+            -e "s|__SHA256__|${SHA256}|g" \
+            .github/cask.template.rb > tap/Casks/colimabar.rb
+
+          cd tap
+          git config user.name  "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add Casks/colimabar.rb
+          if git diff --cached --quiet Casks/colimabar.rb; then
+            echo "No changes to Casks/colimabar.rb; skipping commit."
+            exit 0
+          fi
+          git commit -m "Bump colimabar to ${VERSION}"
+          git push origin HEAD
